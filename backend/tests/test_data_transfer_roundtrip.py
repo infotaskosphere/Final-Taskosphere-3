@@ -144,3 +144,42 @@ def test_new_backup_job_is_claimed_immediately():
         job = await br._claim_backup_job(raw)
         assert job is not None and job["_id"] == "job-1"
     _run(go())
+
+
+def test_purchase_register_export_formats():
+    """Same Export / Tally as the commercial app: xlsx register, csv, Tally XML (balanced), masters."""
+    from openpyxl import load_workbook
+    import backend.invoicing as inv
+    from backend import purchase_exports as px
+
+    async def go():
+        raw = mongomock_motor.AsyncMongoMockClient()["purch"]
+        inv.db = raw
+        await raw.companies.insert_many([dict(c) for c in seed.docs()["companies"]])
+        await raw.purchase_invoices.insert_many([
+            {"id": "pi-1", "company_id": seed.CO_A, "supplier_name": "Office Supplies Co", "supplier_gstin": "24AAFCO3333M1Z2",
+             "invoice_no": "OS/889", "invoice_date": "2026-10-03", "taxable_amount": 1000.0, "total_gst": 180.0,
+             "cgst_amount": 90.0, "sgst_amount": 90.0, "igst_amount": 0.0, "grand_total": 1180.0, "status": "unpaid"},
+            {"id": "pi-2", "company_id": seed.CO_A, "supplier_name": "Cloud Host Ltd", "supplier_gstin": "27AACCC1111A1Z5",
+             "invoice_no": "CH-77", "invoice_date": "2026-10-09", "taxable_amount": 5000.0, "total_gst": 900.0,
+             "cgst_amount": 0.0, "sgst_amount": 0.0, "igst_amount": 900.0, "grand_total": 5900.0, "status": "paid"},
+        ])
+
+        async def body_of(resp):
+            return b"".join([c async for c in resp.body_iterator])
+
+        admin = _admin()
+        xlsx = await body_of(await inv.export_purchase_invoices(inv.PurchaseExportRequest(format="xlsx"), admin))
+        wb = load_workbook(io.BytesIO(xlsx))
+        assert len(wb.sheetnames) >= 2
+        csv = (await body_of(await inv.export_purchase_invoices(inv.PurchaseExportRequest(format="csv", filters={"search": "cloud"}), admin))).decode()
+        assert "CH-77" in csv and "OS/889" not in csv
+        check = await inv.export_purchase_invoices(inv.PurchaseExportRequest(format="tally_xml", dry_run=True), admin)
+        assert check["count"] == 2 and check["voucher_count"] == 2
+        xml = (await body_of(await inv.export_purchase_invoices(
+            inv.PurchaseExportRequest(format="tally_xml", mark_exported=True), admin))).decode()
+        assert px.check_tally_xml_balanced(xml) == [] and "OS/889" in xml
+        assert (await raw.purchase_invoices.find_one({"id": "pi-1"})).get("tally_exported_at")
+        masters = (await body_of(await inv.export_purchase_invoices(inv.PurchaseExportRequest(format="tally_masters"), admin))).decode()
+        assert "Office Supplies Co" in masters
+    _run(go())

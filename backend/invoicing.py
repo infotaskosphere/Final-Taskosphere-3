@@ -2750,6 +2750,132 @@ async def _match_purchase_client(parsed: dict, current_user: User, client_id: st
 def _purchase_scope_query(current_user: User) -> dict:
     return {} if getattr(current_user, "role", None) == "admin" else {"created_by": current_user.id}
 
+# ═══════════════════════════════════════════════════════════
+# PURCHASE REGISTER EXPORT — Tally XML · Excel register · CSV
+# Same request/response as tasko-commecial (backend/purchase_exports.py is shared).
+# ═══════════════════════════════════════════════════════════
+from backend import purchase_exports as _px  # noqa: E402
+
+
+class PurchaseExportRequest(BaseModel):
+    format: str = "xlsx"                      # tally_xml | tally_masters | xlsx | csv
+    ids: Optional[List[str]] = None
+    filters: Dict[str, Any] = {}
+    options: Dict[str, Any] = {}
+    sort_by: str = "invoice_date"
+    sort_dir: str = "asc"
+    mark_exported: bool = False
+    allow_mixed_companies: bool = False
+    dry_run: bool = False
+
+
+def _purchase_export_query(user: User, ids: Optional[List[str]], flt: Dict[str, Any]) -> dict:
+    q: dict = {}
+    if user.role != "admin":
+        if user.company_id:
+            q["company_id"] = user.company_id
+        else:
+            q["created_by"] = user.id
+    if ids:
+        q["id"] = {"$in": [str(i) for i in ids]}
+        return q
+    for key in ("company_id", "client_id", "supplier"):
+        val = flt.get(key)
+        if val and val != "all":
+            q["supplier_name" if key == "supplier" else key] = val
+    status = flt.get("status")
+    if status:
+        q["status"] = {"$in": status if isinstance(status, list) else [s for s in str(status).split(",") if s]}
+    if flt.get("date_from") or flt.get("date_to"):
+        rng = {}
+        if flt.get("date_from"):
+            rng["$gte"] = str(flt["date_from"])
+        if flt.get("date_to"):
+            rng["$lte"] = str(flt["date_to"])
+        q["invoice_date"] = rng
+    amount = {}
+    for key, op in (("amount_min", "$gte"), ("amount_max", "$lte")):
+        try:
+            if flt.get(key) not in (None, ""):
+                amount[op] = float(flt[key])
+        except (TypeError, ValueError):
+            pass
+    if amount:
+        q["grand_total"] = amount
+    if flt.get("tally") == "exported":
+        q["tally_exported_at"] = {"$nin": [None, ""]}
+    elif flt.get("tally") == "pending":
+        q["tally_exported_at"] = {"$in": [None, ""]}
+    search = str(flt.get("search") or "").strip()
+    if search:
+        rx = {"$regex": re.escape(search), "$options": "i"}
+        q["$or"] = [{"client_name": rx}, {"supplier_name": rx}, {"invoice_no": rx}, {"supplier_gstin": rx}]
+    return q
+
+
+@router.post("/purchase-invoices/export")
+async def export_purchase_invoices(body: PurchaseExportRequest, current_user: User = Depends(get_current_user)):
+    """xlsx register (+ Tally voucher lines + summary) · csv · Tally XML vouchers · Tally ledger masters."""
+    if not _perm(current_user):
+        raise HTTPException(403, "Access denied")
+    if body.format not in ("tally_xml", "tally_masters", "xlsx", "csv"):
+        raise HTTPException(400, "Unknown export format")
+    q = _purchase_export_query(current_user, body.ids, body.filters or {})
+    sort_field = body.sort_by if body.sort_by in ("invoice_date", "created_at", "grand_total", "supplier_name", "invoice_no") else "invoice_date"
+    docs = await db.purchase_invoices.find(q, {"_id": 0}).sort(sort_field, -1 if body.sort_dir == "desc" else 1).to_list(5000)
+    if not docs:
+        raise HTTPException(404, "No purchase bills match this selection.")
+    names = {c["id"]: str(c.get("name") or "") for c in await db.companies.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(1000) if c.get("id")}
+    for d in docs:
+        d["company_name"] = names.get(d.get("company_id") or "", d.get("company_name") or "")
+    is_tally = body.format in ("tally_xml", "tally_masters")
+    company_ids = sorted({d.get("company_id") or "" for d in docs})
+    if is_tally and len(company_ids) > 1 and not body.allow_mixed_companies:
+        raise HTTPException(400, detail={
+            "code": "mixed_companies",
+            "message": f"These bills belong to {len(company_ids)} different companies. A Tally file is imported into one company at a time - "
+                       "filter the register by company first.",
+            "companies": [names.get(c, "(no company)") for c in company_ids]})
+    options = {k: v for k, v in (body.options or {}).items() if k in _px.DEFAULT_TALLY_OPTIONS}
+    total = round(sum(float(d.get("grand_total") or 0) for d in docs if d.get("status") != "cancelled"), 2)
+    tally_res = None
+    if is_tally:
+        tally_res = _px.build_tally_xml(docs, options, part="masters" if body.format == "tally_masters" else
+                                        ("all" if options.get("create_masters", True) else "vouchers"))
+    if body.dry_run:
+        issues: List[str] = []
+        for d in docs:
+            issues.extend(_px._issues_for(d))
+        return {"count": len(docs), "total": total,
+                "already_exported": sum(1 for d in docs if d.get("tally_exported_at")),
+                "companies": [names.get(c, "(no company)") for c in company_ids],
+                "voucher_count": (tally_res or {}).get("voucher_count"), "masters": (tally_res or {}).get("masters"),
+                "skipped": (tally_res or {}).get("skipped", []), "issues": issues[:100], "issue_count": len(issues)}
+    only = names.get(company_ids[0], "") if len(company_ids) == 1 else "All_Companies"
+    dates = sorted(d.get("invoice_date") or "" for d in docs if d.get("invoice_date"))
+    span = f"{dates[0]}_to_{dates[-1]}" if dates else datetime.now().date().isoformat()
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{only}_{span}").strip("_")[:90] or "export"
+    if body.format == "xlsx":
+        data = _px.build_register_xlsx(docs, {"title": f"Purchase Register - {only.replace('_', ' ')}",
+                                              "subtitle": f"Invoice dates {span.replace('_', ' ')}"}, options)
+        media, fname = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"Purchase_Register_{base}.xlsx"
+    elif body.format == "csv":
+        data = _px.build_register_csv(docs)
+        media, fname = "text/csv; charset=utf-8", f"Purchase_Register_{base}.csv"
+    else:
+        data = tally_res["xml"].encode("utf-8")
+        media = "application/xml"
+        fname = f"Tally_{'Ledger_Masters' if body.format == 'tally_masters' else 'Purchase_Vouchers'}_{base}.xml"
+        if body.mark_exported and body.format == "tally_xml":
+            ids = [d["id"] for d in docs if d.get("status") != "cancelled" and float(d.get("grand_total") or 0) > 0
+                   and (d.get("supplier_name") or "").strip()]
+            if ids:
+                await db.purchase_invoices.update_many({"id": {"$in": ids}}, {"$set": {
+                    "tally_exported_at": datetime.now(timezone.utc).isoformat(), "tally_exported_by": current_user.id}})
+    return StreamingResponse(BytesIO(data), media_type=media, headers={
+        "Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"})
+
+
 @router.get("/purchase-invoices")
 async def list_purchase_invoices(
     client_id: Optional[str] = Query(None),
