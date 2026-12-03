@@ -40,6 +40,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
+from backend import portable_secrets
 from backend.dependencies import DB_NAME, MONGO_URL, client, db, get_current_user, get_user_permissions
 from backend.models import User
 from backend.permission_governance import GOVERNED_MODULES
@@ -1364,6 +1365,11 @@ def _replace(value: Any, replacements: dict[str, str]) -> Any:
 async def _restore(manifest: dict, collections: list[tuple[str, list[dict]]], current_user: User):
     raw = _raw_db()
     restored = removed = 0
+    secret_stats: dict = {}
+    collections = [
+        (name, [portable_secrets.import_doc(name, dict(doc), secret_stats) for doc in docs])
+        for name, docs in collections
+    ]
     selected_names = {name for name, _ in collections}
 
     for name in selected_names:
@@ -1413,7 +1419,13 @@ async def _restore(manifest: dict, collections: list[tuple[str, list[dict]]], cu
                 await raw[name].update_one(query, {"$set": doc}, upsert=True)
             restored += 1
 
-    return {"restored_documents": restored, "removed_documents": removed}
+    return {
+        "restored_documents": restored,
+        "removed_documents": removed,
+        "secrets_reencrypted": secret_stats.get("secrets_reencrypted", 0),
+        "secrets_unreadable": secret_stats.get("secrets_unreadable", 0),
+        "secrets_unreadable_where": secret_stats.get("secrets_unreadable_where", {}),
+    }
 
 
 @router.post("/restore")
@@ -1508,6 +1520,7 @@ async def _build_archive(
         "owner_user_id": _s(user.id),
         "bson_encoding": "MongoDB Extended JSON v2 canonical",
         "encryption": "AES-256-GCM + PBKDF2-HMAC-SHA256",
+        portable_secrets.MANIFEST_FLAG: True,
         "selection": "full" if not requested else "custom",
         "backup_strategy": "module_wise_cumulative" if not requested else "selected_cumulative",
         "modules": {
@@ -1574,7 +1587,9 @@ async def _build_archive(
                     pending_lines = []
                     pending_bytes = 0
                     async for doc in cursor:
-                        pending_lines.append(doc)
+                        # Vault / portal / mailbox secrets travel as plaintext inside
+                        # the encrypted archive so another installation can read them.
+                        pending_lines.append(portable_secrets.export_doc(name, doc))
                         try:
                             pending_bytes += len(bson.encode(doc))
                         except Exception:

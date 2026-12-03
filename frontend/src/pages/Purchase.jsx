@@ -1,3 +1,4 @@
+import ModuleDataTransfer from '@/components/ModuleDataTransfer';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { format, parseISO } from 'date-fns';
 import { toast } from 'sonner';
@@ -320,6 +321,7 @@ function Purchase() {
                 </p>
               </div>
             </div>
+            <ModuleDataTransfer module="purchase_invoices" label="Purchase Invoices" onImported={() => fetchAll()} />
             <Button onClick={fetchAll} variant="outline" className="bg-white/10 border-white/25 text-white hover:bg-white/20">
               <RefreshCw className="h-4 w-4 mr-2" /> Refresh
             </Button>

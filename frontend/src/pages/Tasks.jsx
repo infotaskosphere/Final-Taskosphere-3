@@ -1,3 +1,4 @@
+import ModuleDataTransfer from '@/components/ModuleDataTransfer';
 import React, { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import useDark from '../hooks/useDark';
@@ -888,6 +889,7 @@ export default function Tasks() {
   const user = authUser || { id: '', full_name: 'User', role: 'staff', permissions: { view_other_tasks: [], can_view_all_tasks: false } };
   const [searchParams, setSearchParams] = useSearchParams();
 
+  const [tasksReloadKey, setTasksReloadKey] = useState(0); // bumped after an Excel import
   const apiFetch = React.useCallback(async (endpoint) => {
     try {
       const res = await api.get(endpoint);
@@ -1218,7 +1220,7 @@ export default function Tasks() {
       isMounted = false;
       if (bgRefreshTimeoutId) clearTimeout(bgRefreshTimeoutId);
     };
-  }, [apiFetch]);
+  }, [apiFetch, tasksReloadKey]);
 
   // ── Auto-open task detail / edit from URL param (?taskId=X&edit=1) ─────────────────
   useEffect(() => {
@@ -2286,6 +2288,7 @@ export default function Tasks() {
               {/* Dialog stays mounted even while permissions/data are still loading —
                   gating the whole <Dialog> made it unmount + remount (form flashed closed
                   then re-opened) when auth permissions resolved after navigation. */}
+                <ModuleDataTransfer module="tasks" label="Tasks" compact onImported={() => setTasksReloadKey(k => k + 1)} />
                 <Dialog open={dialogOpen} onOpenChange={(o) => { setDialogOpen(o); if (!o) resetForm(); }}>
                   {/* GLITCH FIX: creating your own task must always be available —
                       it must not be hidden behind the universal can_edit_tasks flag,
