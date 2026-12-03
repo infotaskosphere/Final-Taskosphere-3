@@ -168,3 +168,5 @@ Metaphone==0.6
 # PDF Generation
 # =========================
 reportlab==4.1.0
+# Backup compression (.onx backups)
+zstandard>=0.23.0

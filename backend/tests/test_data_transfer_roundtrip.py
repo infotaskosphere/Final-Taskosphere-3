@@ -122,3 +122,25 @@ def test_backup_secrets_are_portable():
         assert em._decrypt((await dst.email_connections.find_one({"id": "ec-1"}))["app_password_enc"]) == "abcd efgh"
         assert (await dst.invoices.find_one({"id": "inv-2"}))["company_id"] == seed.CO_B
     _run(go())
+
+
+def test_administrator_role_enum_may_restore():
+    from backend.backup_restore import _is_admin
+    assert _is_admin(_admin()) is True  # role is UserRole.admin (an enum)
+    assert _is_admin(User(**{**{k: v for k, v in seed.docs()["users"][1].items() if k in User.model_fields}})) is False
+
+
+def test_new_backup_job_is_claimed_immediately():
+    """A freshly created job must be claimable at once (it used to wait 120 s)."""
+    from backend import backup_restore as br
+
+    async def go():
+        raw = mongomock_motor.AsyncMongoMockClient()["jobs"]
+        br.db = raw
+        # exactly what POST /app-backup/create does
+        br._set_backup_progress("job-1", owner_user_id=seed.ADMIN, phase="queued", percent=2.0)
+        await br._persist_backup_job("job-1", _admin(), "Backup#Pass1", None)
+        await asyncio.sleep(0.05)  # let the async progress write land
+        job = await br._claim_backup_job(raw)
+        assert job is not None and job["_id"] == "job-1"
+    _run(go())
