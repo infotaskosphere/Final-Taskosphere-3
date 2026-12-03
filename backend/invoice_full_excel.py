@@ -20,6 +20,9 @@ Import  →  POST /invoices/import-full/preview   (multipart .xlsx → JSON)
     recalculation), so the imported invoice is identical in the list, in the
     PDF/print design (template / theme / colour are carried) and in the
     accounting reports.
+
+The format is shared with the tasko-commecial (commercial) app: a workbook exported
+from either app imports into the other (same sheets, headers and format marker).
 """
 from __future__ import annotations
 
@@ -170,8 +173,18 @@ _KNOWN_INVOICE_KEYS = {k for k, _, _ in INVOICE_COLS} | {
 _PROTECTED_KEYS = {
     "_id", "id", "company_id", "client_id", "invoice_no", "items", "created_by",
     "created_at", "updated_at", "original_invoice_id", "amount_paid", "amount_due",
-    "status", "imported_from",
+    "status", "imported_from", "pdf_drive_link",
 }
+# Tenant, licence and ledger bookkeeping belongs to the system the invoice was
+# exported from: it is neither exported nor accepted from a file.
+_SYSTEM_KEY_PARTS = ("tenant", "license", "licence", "commercial_customer", "journal", "posting",
+                     "ledger_", "accounting_", "voucher_id", "_hash", "sync_")
+
+
+def _is_system_key(k: str) -> bool:
+    k = str(k or "").lower()
+    return (k in _PROTECTED_KEYS or k.endswith("company_id") or k.endswith("_customer_id")
+            or any(part in k for part in _SYSTEM_KEY_PARTS))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -350,7 +363,8 @@ def _build_workbook(invoices: List[dict], companies: Dict[str, dict],
         comp = companies.get(inv.get("company_id") or "", {})
         cli = clients.get(inv.get("client_id") or "", {})
         extra = {k: v for k, v in inv.items()
-                 if k not in _KNOWN_INVOICE_KEYS and not isinstance(v, (bytes, bytearray))}
+                 if k not in _KNOWN_INVOICE_KEYS and not _is_system_key(k)
+                 and not isinstance(v, (bytes, bytearray))}
         row = {
             **{k: inv.get(k) for k, _, _ in INVOICE_COLS},
             "ref": ref,
@@ -516,6 +530,10 @@ def parse_full_workbook(content: bytes) -> dict:
         ref = r.get("ref") or i
         inv = dict(r)
         inv["ref"] = ref
+        # The file's Company ID belongs to the system it was exported from (maybe another
+        # app); keep it only as a matching hint so it is never sent back as this
+        # workspace's company_id.
+        inv["exported_company_ref"] = str(inv.pop("company_id", "") or "")
         inv["invoice_type"] = _type_from_label(r.get("invoice_type", ""))
         inv["status"] = _status_from_label(r.get("status", ""))
         rp = (r.get("recurrence_pattern") or "").lower()
@@ -524,7 +542,8 @@ def parse_full_workbook(content: bytes) -> dict:
         if r.get("extra_json"):
             try:
                 extra = json.loads(r["extra_json"])
-                inv["extra"] = extra if isinstance(extra, dict) else {}
+                inv["extra"] = ({k: v for k, v in extra.items() if not _is_system_key(k)}
+                                if isinstance(extra, dict) else {})
             except Exception:  # noqa: BLE001
                 warnings.append(f"Row {i}: 'Other Fields (JSON)' is not valid JSON — ignored.")
         inv.pop("extra_json", None)
@@ -626,6 +645,8 @@ async def preview_full_import(
 class ImportFullRequest(BaseModel):
     invoices: List[dict] = []
     company_id: str = ""          # optional override: put every invoice into this company
+    # Company Name in the file → company id here (chosen on the preview screen).
+    company_map: Dict[str, str] = {}
     skip_duplicates: bool = True
 
 
@@ -643,7 +664,7 @@ _TOTAL_KEYS = ("subtotal", "total_discount", "total_taxable", "total_cgst",
                "total_sgst", "total_igst", "total_gst", "grand_total")
 
 
-async def _resolve_company(inv: dict, override: str, cache: dict) -> Optional[dict]:
+async def _resolve_company(inv: dict, override: str, cache: dict, company_map: Optional[Dict[str, str]] = None) -> Optional[dict]:
     if not cache:
         for c in await db.companies.find({}, {"_id": 0, "id": 1, "name": 1, "gstin": 1}).to_list(10_000):
             cache.setdefault("by_id", {})[c["id"]] = c
@@ -653,7 +674,10 @@ async def _resolve_company(inv: dict, override: str, cache: dict) -> Optional[di
     by_id, by_name, by_gstin = cache.get("by_id", {}), cache.get("by_name", {}), cache.get("by_gstin", {})
     if override:
         return by_id.get(override)
-    return (by_id.get(inv.get("company_id") or "")
+    mapped = (company_map or {}).get(str(inv.get("company_name") or "").strip())
+    if mapped:
+        return by_id.get(mapped)
+    return (by_id.get(inv.get("exported_company_ref") or inv.get("company_id") or "")
             or by_gstin.get(str(inv.get("company_gstin") or "").strip().upper())
             or by_name.get(_norm_header(inv.get("company_name"))))
 
@@ -693,7 +717,7 @@ async def import_invoices_full(
     for inv in ordered:
         label = inv.get("invoice_no") or f"Ref {inv.get('ref')}"
         try:
-            company = await _resolve_company(inv, data.company_id, comp_cache)
+            company = await _resolve_company(inv, data.company_id, comp_cache, data.company_map)
             if not company:
                 res.errors.append(f"{label}: company '{inv.get('company_name') or inv.get('company_id')}' "
                                   f"not found — choose a target company and import again.")
@@ -761,7 +785,7 @@ async def import_invoices_full(
             doc: Dict[str, Any] = {}
             # Extra (non-standard) fields first, so dedicated columns win
             for k, v in (inv.get("extra") or {}).items():
-                if k not in _PROTECTED_KEYS:
+                if not _is_system_key(k):
                     doc[k] = v
             doc.update({
                 "id": str(uuid.uuid4()),
