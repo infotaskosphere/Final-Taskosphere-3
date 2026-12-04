@@ -40,6 +40,8 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
+from backend import portable_secrets
+from backend import onx_format
 from backend.dependencies import DB_NAME, MONGO_URL, client, db, get_current_user, get_user_permissions
 from backend.models import User
 from backend.permission_governance import GOVERNED_MODULES
@@ -61,8 +63,8 @@ FORMAT_VERSION = 1
 PBKDF2_ITERATIONS = 390_000
 CHUNK_SIZE = 1024 * 1024
 MAX_BACKUP_UPLOAD_BYTES = 100 * 1024 * 1024
-NEW_BACKUP_EXTENSION = ".onenexa"
-LEGACY_BACKUP_EXTENSIONS = {".taskosphere"}
+NEW_BACKUP_EXTENSION = onx_format.ONX_EXTENSION  # compressed + encrypted, Taskosphere-only
+LEGACY_BACKUP_EXTENSIONS = {".onenexa", ".taskosphere"}
 SUPPORTED_BACKUP_EXTENSIONS = {NEW_BACKUP_EXTENSION, *LEGACY_BACKUP_EXTENSIONS}
 BACKUP_HISTORY_COLLECTION = "backup_history"
 BACKUP_GRIDFS_BUCKET = "taskosphere_backups"
@@ -85,6 +87,9 @@ AUTH_FIELDS_TO_PRESERVE = {
     "google_id", "google_sub", "mfa_secret", "two_factor_secret",
     "reset_token", "reset_token_expires", "verification_token",
     "token_version", "session_version", "security_stamp",
+    # The restoring administrator keeps the email(s) they sign in with; a
+    # backup from another installation must not change their login.
+    "email", "email_normalized", "login_emails", "status",
 }
 
 USER_LINKED_FIELDS = {
@@ -110,7 +115,10 @@ MODULE_COLLECTION_MAP = {
 
 
 def _is_admin(user: User) -> bool:
-    return str(getattr(user, "role", "")).lower() == "admin"
+    role = getattr(user, "role", "")
+    # User.role is a UserRole enum: on Python 3.11+ str(UserRole.admin) is
+    # "UserRole.admin", which locked every administrator out of restore.
+    return str(getattr(role, "value", role)).lower() == "admin"
 
 
 def _require_backup_access(user: User) -> None:
@@ -491,6 +499,32 @@ def start_inline_backup_worker():
 def _backup_gridfs(raw):
     return AsyncIOMotorGridFSBucket(raw, bucket_name=BACKUP_GRIDFS_BUCKET, chunk_size_bytes=CHUNK_SIZE)
 
+# Older backups are removed automatically so History never fills the database
+# (the hosted cluster has a small storage quota). BACKUP_HISTORY_KEEP=0 keeps all.
+BACKUP_HISTORY_KEEP = int(os.getenv("BACKUP_HISTORY_KEEP", "5") or 5)
+
+
+async def _prune_backup_history(raw, query: dict) -> int:
+    if BACKUP_HISTORY_KEEP <= 0:
+        return 0
+    rows = await raw[BACKUP_HISTORY_COLLECTION].find(
+        query, {"_id": 1, "artifact_file_id": 1}
+    ).sort("created_at", -1).to_list(1000)
+    removed = 0
+    for row in rows[BACKUP_HISTORY_KEEP:]:
+        artifact_id = row.get("artifact_file_id")
+        if artifact_id is not None and not isinstance(artifact_id, ObjectId):
+            artifact_id = ObjectId(artifact_id) if ObjectId.is_valid(str(artifact_id)) else None
+        if artifact_id is not None:
+            try:
+                await _backup_gridfs(raw).delete(artifact_id)
+            except Exception:
+                logger.warning("Old backup artifact %s could not be removed", artifact_id, exc_info=True)
+        await raw[BACKUP_HISTORY_COLLECTION].delete_one({"_id": row["_id"]})
+        removed += 1
+    return removed
+
+
 
 async def _ensure_backup_history_indexes(raw):
     await raw[BACKUP_HISTORY_COLLECTION].create_index([("created_at", -1)])
@@ -566,6 +600,10 @@ async def _persist_backup_history(output: str, filename: str, manifest: dict, cu
             "artifact_file_id": artifact_id,
             "format_version": manifest.get("version", FORMAT_VERSION),
         })
+        try:
+            await _prune_backup_history(raw, {})
+        except Exception:
+            logger.warning("Backup history pruning failed", exc_info=True)
         return history_id
     except Exception as exc:
         logger.warning("Could not persist backup artifact to GridFS (%s). Proceeding with local artifact fallback.", exc)
@@ -673,6 +711,48 @@ def _encrypt(
 
 
 def _decrypt(source_path: str, password: str) -> str:
+    if onx_format.is_onx(source_path):
+        try:
+            return onx_format.read_onx(source_path, password)
+        except onx_format.OnxError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _decrypt_legacy(source_path, password)
+
+
+def _write_onx_with_progress(
+    zip_path: str,
+    output_path: str,
+    password: str,
+    progress_id: str | None = None,
+    progress_start: float = 90.0,
+    progress_end: float = 100.0,
+    started_at: float | None = None,
+) -> None:
+    """Compress (zstd) + encrypt the finished backup into a .onx file."""
+    last = [0.0]
+
+    def report(done: int, total: int) -> None:
+        now = time.monotonic()
+        if now - last[0] < 0.5 and done < total:
+            return
+        last[0] = now
+        _set_backup_progress(
+            progress_id,
+            phase="encrypting",
+            percent=round(progress_start + (progress_end - progress_start) * done / max(1, total) * 0.99, 2),
+            processed_bytes=done,
+            total_bytes=total,
+            current_collection="Compressing and encrypting…",
+            elapsed_seconds=round(now - (started_at or now), 1),
+        )
+
+    try:
+        onx_format.write_onx(zip_path, output_path, password, progress=report)
+    except onx_format.OnxError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _decrypt_legacy(source_path: str, password: str) -> str:
     with open(source_path, "rb") as source:
         salt, nonce = _read_header(source)
         payload = source.read()
@@ -1113,11 +1193,13 @@ async def create_backup(request: Request, current_user: User = Depends(get_curre
     if not progress_id:
         progress_id = secrets.token_urlsafe(24)
 
-    # Immediately mark progress as preparing so the client sees instant progress
+    # Immediately show progress. The phase must be "queued": any other phase is
+    # persisted as status "running" with a fresh heartbeat, and the worker then
+    # ignores the job until that heartbeat is 120 s old (backups sat at 2%).
     _set_backup_progress(
         progress_id,
         owner_user_id=_s(current_user.id),
-        phase="preparing",
+        phase="queued",
         percent=2.0,
         processed_documents=0,
         total_documents=0,
@@ -1264,7 +1346,7 @@ async def download_created_backup(progress_id: str, request: Request, current_us
 
     item = _BACKUP_OUTPUTS.get(progress_id)
     if item and item.get("owner_user_id") == _s(current_user.id) and os.path.exists(item.get("path", "")):
-        return FileResponse(item["path"], media_type="application/octet-stream", filename=item.get("filename") or "onenexa-backup.onenexa")
+        return FileResponse(item["path"], media_type="application/octet-stream", filename=item.get("filename") or "onenexa-backup.onx")
     raise HTTPException(status_code=409, detail="Backup is complete but no downloadable artifact is currently available.")
 
 
@@ -1328,6 +1410,20 @@ async def delete_backup_history(backup_id: str, current_user: User = Depends(get
 
 
 
+class _ArchiveDocs:
+    """Records of one collection, read from the backup file on demand
+    (a large backup is never held in memory at once)."""
+
+    def __init__(self, zip_path: str, entry: str):
+        self.zip_path, self.entry = zip_path, entry
+
+    def __iter__(self):
+        with zipfile.ZipFile(self.zip_path, "r") as archive, archive.open(self.entry, "r") as member:
+            for line in member:
+                if line.strip():
+                    yield _load(line.decode("utf-8"))
+
+
 async def _read_archive(zip_path: str):
     try:
         with zipfile.ZipFile(zip_path, "r") as archive:
@@ -1342,8 +1438,7 @@ async def _read_archive(zip_path: str):
                 entry = f"collections/{meta['safe_name']}.jsonl"
                 if entry not in names:
                     raise ValueError(f"Collection payload missing: {name}")
-                docs = [_load(line) for line in archive.read(entry).decode().splitlines() if line.strip()]
-                collections.append((name, docs))
+                collections.append((name, _ArchiveDocs(zip_path, entry)))
             return manifest, collections
     except HTTPException:
         raise
@@ -1361,28 +1456,39 @@ def _replace(value: Any, replacements: dict[str, str]) -> Any:
     return value
 
 
-async def _restore(manifest: dict, collections: list[tuple[str, list[dict]]], current_user: User):
+RESTORE_BATCH_SIZE = 500
+
+
+async def _bulk_replace(collection, docs: list[dict]) -> int:
+    from pymongo import ReplaceOne
+
+    ops = [ReplaceOne({"_id": d["_id"]} if d.get("_id") is not None else {"id": d.get("id")}, d, upsert=True) for d in docs]
+    if not ops:
+        return 0
+    try:
+        await collection.bulk_write(ops, ordered=False)
+    except TypeError:
+        # Test doubles (mongomock) do not accept current pymongo bulk ops.
+        for op in ops:
+            await collection.replace_one(op._filter, op._doc, upsert=True)
+    return len(ops)
+
+
+async def _restore(manifest: dict, collections, current_user: User):
     raw = _raw_db()
     restored = removed = 0
+    secret_stats: dict = {}
     selected_names = {name for name, _ in collections}
 
+    # Clear each restored collection in one operation (was one delete per record).
     for name in selected_names:
         if name in EXCLUDED_COLLECTIONS:
             continue
         if name == "users":
             result = await raw.users.delete_many({"id": {"$ne": current_user.id}})
-            removed += getattr(result, "deleted_count", 0)
-            continue
-
-        existing = await raw[name].find({}).to_list(100000)
-        for doc in existing:
-            if doc.get("_id") is not None:
-                await raw[name].delete_one({"_id": doc["_id"]})
-            elif doc.get("id") is not None:
-                await raw[name].delete_one({"id": doc["id"]})
-            else:
-                continue
-            removed += 1
+        else:
+            result = await raw[name].delete_many({})
+        removed += getattr(result, "deleted_count", 0)
 
     for name, docs in collections:
         if name in EXCLUDED_COLLECTIONS:
@@ -1391,29 +1497,34 @@ async def _restore(manifest: dict, collections: list[tuple[str, list[dict]]], cu
         if name == "users":
             live_admin = await raw.users.find_one({"id": current_user.id})
             for doc in docs:
-                doc = dict(doc)
+                doc = portable_secrets.import_doc(name, dict(doc), secret_stats)
                 if _s(doc.get("id")) == _s(current_user.id) and live_admin:
                     for field in AUTH_FIELDS_TO_PRESERVE:
                         if field in live_admin:
                             doc[field] = live_admin[field]
                     doc["id"] = current_user.id
+                    if live_admin.get("_id") is not None:
+                        doc["_id"] = live_admin["_id"]
                 query = {"id": doc.get("id")} if doc.get("id") is not None else {"_id": doc.get("_id")}
-                if hasattr(raw.users, "replace_one"):
-                    await raw.users.replace_one(query, doc, upsert=True)
-                else:
-                    await raw.users.update_one(query, {"$set": doc}, upsert=True)
+                await raw.users.replace_one(query, doc, upsert=True)
                 restored += 1
             continue
 
+        batch: list[dict] = []
         for doc in docs:
-            query = {"_id": doc["_id"]} if doc.get("_id") is not None else {"id": doc.get("id")}
-            if hasattr(raw[name], "replace_one"):
-                await raw[name].replace_one(query, doc, upsert=True)
-            else:
-                await raw[name].update_one(query, {"$set": doc}, upsert=True)
-            restored += 1
+            batch.append(portable_secrets.import_doc(name, dict(doc), secret_stats))
+            if len(batch) >= RESTORE_BATCH_SIZE:
+                restored += await _bulk_replace(raw[name], batch)
+                batch = []
+        restored += await _bulk_replace(raw[name], batch)
 
-    return {"restored_documents": restored, "removed_documents": removed}
+    return {
+        "restored_documents": restored,
+        "removed_documents": removed,
+        "secrets_reencrypted": secret_stats.get("secrets_reencrypted", 0),
+        "secrets_unreadable": secret_stats.get("secrets_unreadable", 0),
+        "secrets_unreadable_where": secret_stats.get("secrets_unreadable_where", {}),
+    }
 
 
 @router.post("/restore")
@@ -1423,7 +1534,7 @@ async def restore_backup(backup: UploadFile = File(...), password: str = Form(..
         raise HTTPException(status_code=400, detail="Type RESTORE exactly to confirm the operation.")
     backup_extension = os.path.splitext(backup.filename or "")[1].lower()
     if backup_extension not in SUPPORTED_BACKUP_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="Upload a .onenexa backup file. Legacy .taskosphere backups are also supported.")
+        raise HTTPException(status_code=400, detail="Upload a .onx backup file. Older .onenexa and .taskosphere backups are also supported.")
     fd, source_path = tempfile.mkstemp(prefix="onenexa-upload-", suffix=backup_extension)
     os.close(fd)
     zip_path = None
@@ -1508,6 +1619,7 @@ async def _build_archive(
         "owner_user_id": _s(user.id),
         "bson_encoding": "MongoDB Extended JSON v2 canonical",
         "encryption": "AES-256-GCM + PBKDF2-HMAC-SHA256",
+        portable_secrets.MANIFEST_FLAG: True,
         "selection": "full" if not requested else "custom",
         "backup_strategy": "module_wise_cumulative" if not requested else "selected_cumulative",
         "modules": {
@@ -1574,7 +1686,9 @@ async def _build_archive(
                     pending_lines = []
                     pending_bytes = 0
                     async for doc in cursor:
-                        pending_lines.append(doc)
+                        # Vault / portal / mailbox secrets travel as plaintext inside
+                        # the encrypted archive so another installation can read them.
+                        pending_lines.append(portable_secrets.export_doc(name, doc))
                         try:
                             pending_bytes += len(bson.encode(doc))
                         except Exception:
@@ -1688,7 +1802,7 @@ async def _build_archive(
         )
 
         await asyncio.to_thread(
-            _encrypt,
+            _write_onx_with_progress,
             zip_path,
             output,
             password,

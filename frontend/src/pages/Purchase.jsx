@@ -1,9 +1,10 @@
+import ModuleDataTransfer from '@/components/ModuleDataTransfer';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { format, parseISO } from 'date-fns';
 import { toast } from 'sonner';
 import {
   UploadCloud, Search, RefreshCw, Building2, FileText, IndianRupee,
-  CheckCircle2, AlertTriangle, ShoppingBag, X, Database, Edit, Trash2, Wallet, Ban, FileSpreadsheet
+  CheckCircle2, AlertTriangle, ShoppingBag, X, Database, Edit, Trash2, Wallet, Ban, FileSpreadsheet, Download
 } from 'lucide-react';
 import GifLoader, { MiniLoader } from '@/components/ui/GifLoader.jsx';
 import { Button } from '@/components/ui/button';
@@ -14,6 +15,8 @@ import api from '@/lib/api';
 import { normalizeCompanies } from "@/lib/companies";
 import { useDark } from '@/hooks/useDark';
 import { GuidanceNote } from '@/components/ui/GuidanceNote.jsx';
+import ExportDialog from '@/components/purchase/ExportDialog.jsx';
+import { EMPTY_FILTERS } from '@/lib/purchase';
 
 const COLORS = {
   deepBlue: '#0D3B66',
@@ -40,6 +43,7 @@ const fmtDate = (value) => {
 
 function Purchase() {
   const isDark = useDark();
+  const [exportOpen, setExportOpen] = useState(false);
   const fileRef = useRef(null);
   const gstr2bFileRef = useRef(null);
   const [loading, setLoading] = useState(true);
@@ -320,6 +324,10 @@ function Purchase() {
                 </p>
               </div>
             </div>
+            <ModuleDataTransfer module="purchase_invoices" label="Purchase Invoices" onImported={() => fetchAll()} />
+            <Button onClick={() => setExportOpen(true)} variant="outline" className="bg-white/10 border-white/25 text-white hover:bg-white/20">
+              <Download className="h-4 w-4 mr-2" /> Export / Tally
+            </Button>
             <Button onClick={fetchAll} variant="outline" className="bg-white/10 border-white/25 text-white hover:bg-white/20">
               <RefreshCw className="h-4 w-4 mr-2" /> Refresh
             </Button>
@@ -825,6 +833,16 @@ function Purchase() {
           </div>
         </DialogContent>
       </Dialog>
+      <ExportDialog
+        open={exportOpen}
+        onClose={() => { setExportOpen(false); fetchAll(); }}
+        isDark={isDark}
+        selectedIds={[]}
+        filters={{ ...EMPTY_FILTERS, search }}
+        matchingCount={filtered.length}
+        sortBy="invoice_date"
+        sortDir="asc"
+      />
     </div>
   );
 }

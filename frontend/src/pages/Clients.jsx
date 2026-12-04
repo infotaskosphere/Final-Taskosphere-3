@@ -1,3 +1,4 @@
+import ModuleDataTransfer from '@/components/ModuleDataTransfer';
 import Papa from 'papaparse/papaparse.js';
 import { motion } from 'framer-motion';
 import { useDark } from '@/hooks/useDark';
@@ -5375,6 +5376,28 @@ export default function Clients() {
     XLSX.writeFile(wb, `clients_export_${format(new Date(), 'dd-MMM-yyyy')}.xlsx`);
     toast.success(`Exported ${sortedClients.length} clients to Excel`);
   }, [sortedClients]);
+  const handleExportCSV = useCallback(() => {
+    if (sortedClients.length === 0) { toast.error('No clients to export'); return; }
+    const headers = ['#', 'Company', 'Type', 'Email', 'Phone', 'City', 'State', 'Services', 'Status', 'Referred By', 'Added'];
+    const rows = sortedClients.map((c, i) => [
+      i + 1, c.company_name, c.client_type, c.email || '', c.phone || '',
+      c.city || '', c.state || '', (c.services || []).join(', '),
+      c.status || 'active', c.referred_by || '',
+      c.created_at ? format(new Date(c.created_at), 'dd-MMM-yyyy') : '',
+    ]);
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = [headers, ...rows].map(r => r.map(esc).join(',')).join('\r\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `clients_export_${format(new Date(), 'dd-MMM-yyyy')}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    toast.success(`Exported ${sortedClients.length} clients to CSV`);
+  }, [sortedClients]);
 
   // ── Delete with undo ────────────────────────────────────────────────────
   const handleDelete = useCallback((client) => {
@@ -7156,11 +7179,16 @@ export default function Clients() {
           <div className={`h-9 px-3 flex items-center rounded-xl text-xs font-bold border whitespace-nowrap flex-shrink-0 ${isDark ? 'bg-slate-700 text-slate-300 border-slate-600' : 'bg-slate-50 text-slate-600 border-slate-200'}`}>
             {sortedClients.length} <span className="ml-1 font-normal text-slate-400">{sortedClients.length !== 1 ? 'clients' : 'client'}</span>
           </div>
-          {/* Export button */}
-          <button onClick={handleExportList} title="Export filtered list to Excel"
-            className={`h-9 w-9 flex items-center justify-center rounded-xl border transition-colors flex-shrink-0 ${isDark ? 'bg-slate-700 border-slate-600 text-slate-300 hover:text-white hover:bg-slate-600' : 'bg-slate-50 border-slate-200 text-slate-500 hover:text-slate-700 hover:bg-slate-100'}`}>
-            <Download className="h-4 w-4" />
+          {/* Export buttons */}
+          <button onClick={handleExportList} title="Export filtered clients to Excel (.xlsx)"
+            className={`h-9 px-3 flex items-center justify-center gap-1.5 rounded-xl border transition-colors flex-shrink-0 ${isDark ? 'bg-slate-700 border-slate-600 text-slate-300 hover:text-white hover:bg-slate-600' : 'bg-slate-50 border-slate-200 text-slate-500 hover:text-slate-700 hover:bg-slate-100'}`}>
+            <FileSpreadsheet className="h-4 w-4" /><span className="hidden xl:inline text-[11px] font-semibold">Excel</span>
           </button>
+          <button onClick={handleExportCSV} title="Export filtered clients to CSV (.csv)"
+            className={`h-9 px-3 flex items-center justify-center gap-1.5 rounded-xl border transition-colors flex-shrink-0 ${isDark ? 'bg-slate-700 border-slate-600 text-slate-300 hover:text-white hover:bg-slate-600' : 'bg-slate-50 border-slate-200 text-slate-500 hover:text-slate-700 hover:bg-slate-100'}`}>
+            <FileText className="h-4 w-4" /><span className="hidden xl:inline text-[11px] font-semibold">CSV</span>
+          </button>
+          <ModuleDataTransfer module="clients" label="Clients" compact ids={sortedClients.map(c => c.id)} onImported={() => fetchClients()} />
           <div className={`flex items-center border rounded-xl p-0.5 gap-0.5 flex-shrink-0 ${isDark ? 'bg-slate-700 border-slate-600' : 'bg-slate-50 border-slate-200'}`}>
             <button onClick={() => setViewMode('board')} className={`w-8 h-8 flex items-center justify-center rounded-lg transition-all ${viewMode === 'board' ? (isDark ? 'bg-slate-500 shadow-sm text-white' : 'bg-white shadow-sm text-slate-700') : 'text-slate-400 hover:text-slate-600'}`} title="Board view"><LayoutGrid className="h-4 w-4" /></button>
             <button onClick={() => setViewMode('list')}  className={`w-8 h-8 flex items-center justify-center rounded-lg transition-all ${viewMode === 'list'  ? (isDark ? 'bg-slate-500 shadow-sm text-white' : 'bg-white shadow-sm text-slate-700') : 'text-slate-400 hover:text-slate-600'}`} title="List view"><List className="h-4 w-4" /></button>
@@ -7918,7 +7946,7 @@ export default function Clients() {
             toast.success('Client deleted');
           } catch { toast.error('Failed to delete client'); }
         }}
-        onView={(c) => { setSelectedClient(c); setClientDetailOpen(true); setShowDupDialog(false); }}
+        onView={(c) => { setSelectedClient(c); setDetailDialogOpen(true); setShowDupDialog(false); }}
         canMerge={canEditClients}
         onMerge={(group) => {
           setShowDupDialog(false);

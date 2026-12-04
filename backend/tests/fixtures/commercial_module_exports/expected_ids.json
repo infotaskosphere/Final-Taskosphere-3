@@ -1,0 +1,1 @@
+{"clients": [{"id": "cl-1"}, {"id": "cl-2"}], "products": [{"id": "pr-1"}], "tasks": [{"id": "t-1"}], "leads": [{"id": "ld-1"}], "quotations": [{"id": "q-1"}], "due_dates": [{"id": "dd-1"}], "dsc_register": [{"id": "dsc-1"}], "visits": [{"id": "vs-1"}], "compliance_masters": [{"id": "cm-1"}], "purchase_invoices": [{"id": "pi-1"}], "salary_employees": [{"id": "se-1"}]}

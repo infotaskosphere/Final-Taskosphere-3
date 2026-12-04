@@ -1,3 +1,4 @@
+import ModuleDataTransfer from '@/components/ModuleDataTransfer';
 import Papa from 'papaparse/papaparse.js';
 import { getJsPDF, getHtml2Canvas, getXLSX } from '@/lib/lazyLibs';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
@@ -2035,6 +2036,8 @@ const ImportModal = ({ open, onClose, isDark, companies, onImportComplete }) => 
   const [importClients, setImportClients] = useState(true);
   const [importInvoices, setImportInvoices] = useState(true);
   const [selectedCompanyId, setSelectedCompanyId] = useState('__none__');
+  // Full export: company name in the file → company here (matched by id, GSTIN or name).
+  const [companyMap, setCompanyMap] = useState({});
 
   // ── useRef ──
   const dropRef = useRef(null);
@@ -2044,6 +2047,7 @@ const ImportModal = ({ open, onClose, isDark, companies, onImportComplete }) => 
     setStep('choose'); setImportMode(''); setFile(null); setParsed(null);
     setError(''); setLoading(false); setProgress(0);
     setResults({ imported: 0, clients: 0, skipped: 0, errors: [], clients_updated: 0 });
+    setCompanyMap({});
   }; 
 
   const handleClose = () => { reset(); onClose(); };
@@ -2116,7 +2120,22 @@ const ImportModal = ({ open, onClose, isDark, companies, onImportComplete }) => 
             throw new Error(err.response?.data?.detail || 'Could not read the exported invoice file');
           }
           if (!data.invoices?.length) throw new Error('No invoices found in the export file.');
-          setParsed({ ...data, mode: 'full' });
+          const labels = [...new Set(data.invoices.map(i => String(i.company_name || '').trim()).filter(Boolean))];
+          const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+          const strip = (x) => norm(x).replace(/\b(private|pvt|limited|ltd|llp|and|co|the)\b/g, '').replace(/\s+/g, ' ').trim();
+          const map = {};
+          labels.forEach(l => {
+            const sample = data.invoices.find(i => String(i.company_name || '').trim() === l) || {};
+            const gst = String(sample.company_gstin || '').trim().toUpperCase();
+            const list = companies || [];
+            const byId = list.find(c => c.id === (sample.exported_company_ref || sample.company_id));
+            const byGst = gst ? list.find(c => String(c.gstin || c.gst_number || '').trim().toUpperCase() === gst) : null;
+            const byName = list.find(c => norm(c.name) === norm(l)) ||
+              (() => { const loose = list.filter(c => strip(c.name) && strip(c.name) === strip(l)); return loose.length === 1 ? loose[0] : null; })();
+            map[l] = byId?.id || byGst?.id || byName?.id || '';
+          });
+          setCompanyMap(map);
+          setParsed({ ...data, mode: 'full', company_labels: labels });
         } else if (isSaleReport) {
           invoices = await parseSaleReportExcel(file);
           if (!invoices.length) throw new Error('No valid sale rows found in SaleReport format.');
@@ -2162,6 +2181,7 @@ const handleImport = async () => {
         const resp = await api.post('/invoices/import-full', {
           invoices: list.slice(i, i + FULL_CHUNK),
           company_id: companyId,          // '' → use the company written in the file
+          company_map: Object.fromEntries(Object.entries(companyMap).filter(([, v]) => v)),
           skip_duplicates: true,
         }, { timeout: 300_000 });
         const d = resp.data;
@@ -2446,9 +2466,40 @@ const handleImport = async () => {
       </div>
     )}
 
+    {parsed.mode === 'full' && (parsed.company_labels?.length || 0) > 0 && selectedCompanyId === '__none__' && (
+      <div className={`rounded-xl border p-3 space-y-2 ${isDark ? 'border-slate-600' : 'border-slate-200'}`}>
+        <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+          Companies in this file — each invoice goes to its own company
+        </p>
+        {parsed.company_labels.map(label => (
+          <div key={label} className="flex items-center gap-2">
+            <div className="flex-1 min-w-0">
+              <p className={`text-xs font-semibold truncate ${isDark ? 'text-slate-200' : 'text-slate-700'}`}>{label}</p>
+              <p className="text-[10px] text-slate-400">
+                {parsed.invoices.filter(i => String(i.company_name || '').trim() === label).length} invoices
+              </p>
+            </div>
+            <div className="w-56 flex-shrink-0">
+              <Select value={companyMap[label] || '__none__'}
+                onValueChange={v => setCompanyMap(m => ({ ...m, [label]: v === '__none__' ? '' : v }))}>
+                <SelectTrigger className={inputCls}><SelectValue placeholder="Pick company" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">— Pick company —</SelectItem>
+                  {(companies || []).map(c => <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+        ))}
+        {parsed.company_labels.some(l => !companyMap[l]) && (
+          <p className="text-[11px] text-amber-600">Pick a company for every name above, or choose one company below for all invoices.</p>
+        )}
+      </div>
+    )}
+
     <div>
       <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-1.5 block">
-        Import Into Company Profile
+        {parsed.mode === 'full' ? 'Or import everything into one company' : 'Import Into Company Profile'}
       </label>
       <Select value={selectedCompanyId} onValueChange={setSelectedCompanyId}>
         <SelectTrigger className={inputCls}>
@@ -2514,6 +2565,7 @@ const handleImport = async () => {
 
     <Button
       onClick={handleImport}
+      disabled={parsed.mode === 'full' && selectedCompanyId === '__none__' && (parsed.company_labels || []).some(l => !companyMap[l])}
       className="w-full h-11 rounded-xl text-white font-semibold"
       style={{ background: 'linear-gradient(135deg, #065f46, #059669)' }}
     >
@@ -2557,6 +2609,7 @@ const handleImport = async () => {
                   { label: 'Invoices Imported', val: results.imported, color: '#1FAF5A' },
                   { label: 'Clients Added/Updated', val: results.clients, color: '#1F6FB2' },
                   { label: 'Inv Skipped (Dup)', val: results.skipped, color: '#F59E0B' },
+                  ...(results.payments !== undefined ? [{ label: 'Payments Imported', val: results.payments, color: '#0E9F8A' }] : []),
                   { label: 'Errors', val: results.errors?.length || 0, color: results.errors?.length ? '#EF4444' : '#94A3B8' },
                 ].map(s => (
                   <div key={s.label} className={`rounded-xl border p-4 text-center ${isDark ? 'bg-slate-700/50 border-slate-600' : 'bg-slate-50 border-slate-200'}`}>
@@ -5672,6 +5725,7 @@ const ProductModal = ({ open, onClose, isDark, onSaved, invoices = [] }) => {
             <Button size="sm" variant="outline" onClick={handleExportCSV} className={`h-8 px-3 text-xs rounded-xl gap-1.5 ${isDark ? 'border-slate-600 text-slate-300 hover:bg-slate-700' : ''}`}>
               <FileDown className="h-3.5 w-3.5" /> Export
             </Button>
+            <ModuleDataTransfer module="products" label="Products & Services" compact onImported={() => { fetchProducts(); onSaved?.(); }} />
             <button onClick={onClose} className={`w-8 h-8 flex items-center justify-center rounded-xl transition-colors ${isDark ? 'text-slate-400 hover:text-slate-200 hover:bg-slate-700' : 'text-slate-400 hover:text-slate-600 hover:bg-slate-100'}`}><X className="h-4 w-4" /></button>
           </div>
         </div>
