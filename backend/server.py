@@ -2900,6 +2900,91 @@ async def export_users(body: Optional[dict] = Body(default=None), current_user: 
                     headers={"Content-Disposition": f'attachment; filename="Users_{stamp}.xlsx"'})
 
 
+# ── Users page → Import (template + preview + import) ───────────────────────
+
+
+def _require_import_admin(current_user: User) -> None:
+    if (current_user.role or "").lower() != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators can import users.")
+
+
+async def _user_import_adapter(current_user: User):
+    """The import goes through the same functions as the Users page: register / update_user / approve_user."""
+    from backend.user_export import _perm_label
+    from backend.user_import import Adapter
+
+    visible = [dict(u) for u in await get_users(None, current_user)]
+    keys = {k for perms in DEFAULT_ROLE_PERMISSIONS.values() for k, v in perms.items() if k.startswith("can_") and isinstance(v, bool)}
+    keys |= {k for u in visible for k, v in (u.get("permissions") or {}).items() if k.startswith("can_") and isinstance(v, bool)}
+
+    class _A(Adapter):
+        allowed_roles = ("staff", "manager", "admin")
+        supported = ()
+        self_id = str(current_user.id)
+        self_email = str(current_user.email or "")
+        perm_keys = tuple(sorted(keys, key=_perm_label))
+        perm_label = staticmethod(_perm_label)
+        users = visible
+
+        async def find_hidden(self, email):
+            return await db.users.find_one({"email": {"$regex": f"^{re.escape(email)}$", "$options": "i"}}, {"_id": 0, "id": 1})
+
+        async def create(self, fields, permissions):
+            role = fields.get("role") or "staff"
+            perms = {**DEFAULT_ROLE_PERMISSIONS.get(role, {}), **permissions} if permissions is not None else None
+            data = UserCreate(**{k: v for k, v in fields.items() if k in UserCreate.model_fields and k not in ("role", "permissions")},
+                              role=role, permissions=perms)
+            out = await register(data, current_user)
+            return out["user"]["id"]
+
+        async def update(self, user, changes):
+            await update_user(str(user["id"]), dict(changes), current_user)
+
+        async def set_status(self, user_id, active):
+            target = next((u for u in visible if str(u.get("id")) == str(user_id)), None) or \
+                await db.users.find_one({"id": user_id}, {"_id": 0, "status": 1})
+            if active and str((target or {}).get("status") or "") in ("", "pending_approval"):
+                await approve_user(user_id, current_user)
+            else:
+                await update_user(user_id, {"is_active": bool(active), "status": "active" if active else "inactive"}, current_user)
+
+    return _A()
+
+
+@api_router.get("/users/import-template")
+async def users_import_template(current_user: User = Depends(get_current_user)):
+    from fastapi.responses import Response
+    from backend.user_import import template_workbook
+
+    _require_import_admin(current_user)
+    content = template_workbook(await _user_import_adapter(current_user))
+    return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="Users_import_template.xlsx"'})
+
+
+@api_router.post("/users/import")
+async def import_users(
+    file: UploadFile = File(...),
+    dry_run: bool = Form(True),
+    activate: bool = Form(False),
+    current_user: User = Depends(get_current_user),
+):
+    """Preview (dry_run, the default) or apply an import of users from Excel / CSV (backend/user_import.py)."""
+    from backend.user_import import ImportFileError, run_import
+
+    _require_import_admin(current_user)
+    content = await file.read()
+    try:
+        result = await run_import(file.filename or "users.xlsx", content, await _user_import_adapter(current_user),
+                                  dry_run=dry_run, activate_new=activate)
+    except ImportFileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not dry_run:
+        await create_audit_log(current_user, "IMPORT_USERS", "user", "import", None,
+                               {"file": file.filename, **result["summary"]})
+    return result
+
+
 @api_router.put("/users/{user_id}", response_model=User)
 async def update_user(
     user_id: str,
