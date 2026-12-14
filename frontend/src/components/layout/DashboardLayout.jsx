@@ -502,14 +502,30 @@ const DashboardLayout = ({ children }) => {
   const orderedSidebarItems = (groupId, items) => { const byPath = new Map(items.map((it) => [it.path, it])); return applyTabOrder(items.map((it) => it.path), sidebarPrefs.order[groupId] || []).map((path) => byPath.get(path)).filter(Boolean); };
   const moveSidebarItem = (groupId, items, path, step) => { const paths = orderedSidebarItems(groupId, items).map((it) => it.path); const from = paths.indexOf(path); const to = from + step; if (from < 0 || to < 0 || to >= paths.length) return; [paths[from], paths[to]] = [paths[to], paths[from]]; sidebarPrefs.setGroupOrder(groupId, paths); };
   const dropSidebarItem = (groupId, items, dragged, target) => { const paths = orderedSidebarItems(groupId, items).map((it) => it.path); const from = paths.indexOf(dragged); const at = paths.indexOf(target); if (from < 0 || at < 0 || from === at) return; const before = from < at ? (paths[at + 1] ?? null) : target; sidebarPrefs.setGroupOrder(groupId, moveTab(paths, dragged, before)); };
+  // Drag an item straight from the normal menu (no need to switch on Arrange Menu first).
+  const sidebarDragProps = (item, groupId, items) => {
+    if (collapsed || !items || items.length < 2) return {};
+    const dragging = dragPath && dragPath !== item.path; const paths = items.map((it) => it.path);
+    const goingDown = dragging && paths.indexOf(dragPath) < paths.indexOf(item.path);
+    const marker = overPath === item.path && dragging ? (goingDown ? 'shadow-[inset_0_-2px_0_0_#60a5fa]' : 'shadow-[inset_0_2px_0_0_#60a5fa]') : '';
+    return {
+      draggable: true,
+      className: `${dragPath === item.path ? 'opacity-40' : ''} ${marker}`,
+      onDragStart: (e) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', item.path); setDragPath(item.path); },
+      onDragOver: (e) => { if (dragPath) { e.preventDefault(); if (overPath !== item.path) setOverPath(item.path); } },
+      onDrop: (e) => { e.preventDefault(); if (dragPath && dragPath !== item.path) dropSidebarItem(groupId, items, dragPath, item.path); setDragPath(null); setOverPath(null); },
+      onDragEnd: () => { setDragPath(null); setOverPath(null); },
+    };
+  };
   const ArrangeRow = ({ item, groupId, items }) => { const Icon = item.icon; const dragging = dragPath && dragPath !== item.path; const paths = items.map((it) => it.path); const goingDown = dragging && paths.indexOf(dragPath) < paths.indexOf(item.path); const marker = overPath === item.path && dragging ? (goingDown ? 'shadow-[inset_0_-2px_0_0_#60a5fa]' : 'shadow-[inset_0_2px_0_0_#60a5fa]') : ''; return <div key={`${groupId}::${item.path}`} draggable tabIndex={0} title="Drag to change the order" aria-label={`${item.label}. Drag to reorder, or press Alt with the up or down arrow.`} onKeyDown={(e) => { if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { e.preventDefault(); moveSidebarItem(groupId, items, item.path, e.key === 'ArrowUp' ? -1 : 1); } }} onDragStart={(e) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', item.path); setDragPath(item.path); }} onDragOver={(e) => { if (dragPath) { e.preventDefault(); if (overPath !== item.path) setOverPath(item.path); } }} onDrop={(e) => { e.preventDefault(); if (dragPath && dragPath !== item.path) dropSidebarItem(groupId, items, dragPath, item.path); setDragPath(null); setOverPath(null); }} onDragEnd={() => { setDragPath(null); setOverPath(null); }} className={`flex items-center gap-3 border border-white/[0.12] bg-white/[0.04] px-3 py-2.5 cursor-grab active:cursor-grabbing text-slate-300 ${dragPath === item.path ? 'opacity-40' : ''} ${marker}`}><Icon className="h-4 w-4 flex-shrink-0 text-slate-400" /><span className="min-w-0 flex-1 truncate text-sm font-medium tracking-tight">{item.label}</span><GripVertical className="h-4 w-4 flex-shrink-0 text-slate-500" /></div>; };
-  const NavItem = ({ item }) => {
+  const NavItem = ({ item, groupId, items }) => {
     if (!checkNavPermission(item)) return null;
     const isActive = location.pathname === item.path ||
       (!item.exact && location.pathname.startsWith(item.path + '/') && item.path !== '/');
     const Icon = item.icon;
 
     return (
+      <div key={`${groupId}::${item.path}`} {...sidebarDragProps(item, groupId, items)}>
       <motion.div
         ref={isActive ? activeItemRef : null}
         whileHover={{ x: collapsed ? 0 : 3 }}
@@ -518,6 +534,7 @@ const DashboardLayout = ({ children }) => {
       >
         <Link
           to={item.path}
+          draggable={false}
           // Warm the Tasks page's lazy chunk on hover/focus so navigating
           // there (including opening "New Task" from elsewhere) doesn't
           // have to wait for the code to download first — that download
@@ -559,6 +576,7 @@ const DashboardLayout = ({ children }) => {
           )}
         </Link>
       </motion.div>
+      </div>
     );
   };
 
@@ -665,7 +683,7 @@ const DashboardLayout = ({ children }) => {
                   {visibleGroupItems.map((item) => (
                     arranging
                       ? ArrangeRow({ item, groupId: group.id, items: visibleGroupItems })
-                      : <NavItem key={item.path} item={item} />
+                      : NavItem({ item, groupId: group.id, items: visibleGroupItems })
                   ))}
                 </div>
               </div>
