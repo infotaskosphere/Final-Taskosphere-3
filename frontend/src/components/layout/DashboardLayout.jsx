@@ -12,7 +12,9 @@ import {
   ScanLine, Lock, Search, Loader2,
   Wallet, CalendarOff, UserPlus, Cake,
   Database, FolderOpen, MessagesSquare, FileBarChart2, Phone,
+  Check, RotateCcw, GripVertical, ArrowUpDown,
 } from 'lucide-react';
+import { applyTabOrder, moveTab, useSidebarOrder } from '@/lib/sidebarOrderPrefs';
 import { Button } from '@/components/ui/button';
 import NotificationBell from './NotificationBell';
 import GifLoader from '@/components/ui/GifLoader.jsx';
@@ -334,6 +336,10 @@ const springSoft = { type: 'spring', stiffness: 300, damping: 20 };
 
 const DashboardLayout = ({ children }) => {
   const { user, logout, hasPermission, loading } = useAuth();
+  const sidebarPrefs = useSidebarOrder(user?.id);
+  const [arrangeMode, setArrangeMode] = useState(false);
+  const [dragPath, setDragPath] = useState(null);
+  const [overPath, setOverPath] = useState(null);
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -491,6 +497,12 @@ const DashboardLayout = ({ children }) => {
   const offsetPx  = isDesktop ? sidebarPx : 0;
 
   /* ── Nav Item ─────────────────────────────────────────────────────── */
+  // ── Arrange Menu: the user's own order of the left-menu items (saved to the account) ──
+  const arranging = arrangeMode && !collapsed;
+  const orderedSidebarItems = (groupId, items) => { const byPath = new Map(items.map((it) => [it.path, it])); return applyTabOrder(items.map((it) => it.path), sidebarPrefs.order[groupId] || []).map((path) => byPath.get(path)).filter(Boolean); };
+  const moveSidebarItem = (groupId, items, path, step) => { const paths = orderedSidebarItems(groupId, items).map((it) => it.path); const from = paths.indexOf(path); const to = from + step; if (from < 0 || to < 0 || to >= paths.length) return; [paths[from], paths[to]] = [paths[to], paths[from]]; sidebarPrefs.setGroupOrder(groupId, paths); };
+  const dropSidebarItem = (groupId, items, dragged, target) => { const paths = orderedSidebarItems(groupId, items).map((it) => it.path); const from = paths.indexOf(dragged); const at = paths.indexOf(target); if (from < 0 || at < 0 || from === at) return; const before = from < at ? (paths[at + 1] ?? null) : target; sidebarPrefs.setGroupOrder(groupId, moveTab(paths, dragged, before)); };
+  const ArrangeRow = ({ item, groupId, items }) => { const Icon = item.icon; const dragging = dragPath && dragPath !== item.path; const paths = items.map((it) => it.path); const goingDown = dragging && paths.indexOf(dragPath) < paths.indexOf(item.path); const marker = overPath === item.path && dragging ? (goingDown ? 'shadow-[inset_0_-2px_0_0_#60a5fa]' : 'shadow-[inset_0_2px_0_0_#60a5fa]') : ''; return <div key={`${groupId}::${item.path}`} draggable tabIndex={0} title="Drag to change the order" aria-label={`${item.label}. Drag to reorder, or press Alt with the up or down arrow.`} onKeyDown={(e) => { if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { e.preventDefault(); moveSidebarItem(groupId, items, item.path, e.key === 'ArrowUp' ? -1 : 1); } }} onDragStart={(e) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', item.path); setDragPath(item.path); }} onDragOver={(e) => { if (dragPath) { e.preventDefault(); if (overPath !== item.path) setOverPath(item.path); } }} onDrop={(e) => { e.preventDefault(); if (dragPath && dragPath !== item.path) dropSidebarItem(groupId, items, dragPath, item.path); setDragPath(null); setOverPath(null); }} onDragEnd={() => { setDragPath(null); setOverPath(null); }} className={`flex items-center gap-3 border border-white/[0.12] bg-white/[0.04] px-3 py-2.5 cursor-grab active:cursor-grabbing text-slate-300 ${dragPath === item.path ? 'opacity-40' : ''} ${marker}`}><Icon className="h-4 w-4 flex-shrink-0 text-slate-400" /><span className="min-w-0 flex-1 truncate text-sm font-medium tracking-tight">{item.label}</span><GripVertical className="h-4 w-4 flex-shrink-0 text-slate-500" /></div>; };
   const NavItem = ({ item }) => {
     if (!checkNavPermission(item)) return null;
     const isActive = location.pathname === item.path ||
@@ -642,15 +654,18 @@ const DashboardLayout = ({ children }) => {
           className="flex-1 overflow-y-auto overflow-x-hidden slim-scroll sidebar-scroll py-4"
         >
           {NAV_GROUPS.filter((group) => group.id === activeSectionId).map((group) => {
-            const visibleGroupItems = group.items.filter(
-              (item) => checkNavPermission(item)
+            const visibleGroupItems = orderedSidebarItems(
+              group.id, group.items.filter((item) => checkNavPermission(item))
             );
             if (visibleGroupItems.length === 0) return null;
             return (
               <div key={group.id} className="mb-2">
+                {arranging && <div className="mx-3 mb-2 flex items-center justify-between gap-2 border border-white/[0.14] bg-white/[0.04] px-2.5 py-2"><span className="text-[11px] leading-snug text-slate-300">Drag items to change the order.</span><button type="button" onClick={() => sidebarPrefs.resetGroup(group.id)} title="Back to the standard order" className="flex flex-shrink-0 items-center gap-1 text-[11px] font-semibold text-slate-300 hover:text-white"><RotateCcw className="h-3 w-3" />Reset</button></div>}
                 <div className={`space-y-1 ${collapsed ? 'px-2' : 'px-3'}`}>
                   {visibleGroupItems.map((item) => (
-                    <NavItem key={item.path} item={item} />
+                    arranging
+                      ? ArrangeRow({ item, groupId: group.id, items: visibleGroupItems })
+                      : <NavItem key={item.path} item={item} />
                   ))}
                 </div>
               </div>
@@ -660,6 +675,12 @@ const DashboardLayout = ({ children }) => {
 
         {/* Collapse button — desktop only */}
         <div className="p-4 border-t hidden lg:block" style={{ borderColor: COLORS.sidebarBorder }}>
+          {!collapsed && (
+            <Button variant="ghost" onClick={() => setArrangeMode((v) => !v)} title={arranging ? 'Finish arranging' : 'Change the order of these menu items'} className={`w-full flex items-center justify-start gap-3 h-11 rounded-xl transition-all mb-1 ${arranging ? 'bg-white/[0.12] text-white' : 'text-slate-300 hover:text-white hover:bg-white/[0.07]'}`}>
+              {arranging ? <Check className="h-4 w-4" /> : <ArrowUpDown className="h-4 w-4" />}
+              <span className="text-sm font-medium">{arranging ? 'Done' : 'Arrange Menu'}</span>
+            </Button>
+          )}
           <Button
             variant="ghost"
             onClick={() => setCollapsed(!collapsed)}
