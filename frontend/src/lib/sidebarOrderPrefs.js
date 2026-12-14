@@ -1,7 +1,9 @@
-// The user's own order for the left-menu items inside each module (Taskosphere, Finix, ...).
-// Saved in this browser, per user. Items the user never placed (for example a page added
-// later) keep their standard position after the placed ones.
-import { useCallback, useEffect, useState } from "react";
+// The user's own order for the left-menu items inside each module (Records, Finix, ...).
+// Saved in the browser right away and on the user's account (/ui-preferences), so the
+// arrangement follows them to other devices. Items the user never placed (for example a
+// page added later) keep their standard position after the placed ones.
+import { useCallback, useEffect, useRef, useState } from "react";
+import api from "@/lib/api";
 
 const keyFor = (userId) => `tasko_sidebar_order_${userId || "anon"}`;
 
@@ -36,9 +38,34 @@ export function moveTab(ids, id, beforeId) {
 
 export function useSidebarOrder(userId) {
   const [order, setOrder] = useState(() => readLocal(userId));
-  useEffect(() => { setOrder(readLocal(userId)); }, [userId]);
+  const saveTimer = useRef(null);
 
-  const persist = useCallback((next) => { setOrder(next); writeLocal(userId, next); }, [userId]);
+  useEffect(() => {
+    setOrder(readLocal(userId));
+    if (!userId) return undefined;
+    let alive = true;
+    api.get("/ui-preferences", { _silent: true })
+      .then((res) => {
+        if (!alive) return;
+        const server = res?.data?.sidebar_order;
+        // The account copy wins when it has something; otherwise keep the local one.
+        if (server && Object.keys(server).length) {
+          setOrder(server);
+          writeLocal(userId, server);
+        }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [userId]);
+
+  const persist = useCallback((next) => {
+    setOrder(next);
+    writeLocal(userId, next);
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
+      api.put("/ui-preferences", { sidebar_order: next }, { _silent: true }).catch(() => {});
+    }, 600);
+  }, [userId]);
 
   return {
     order,

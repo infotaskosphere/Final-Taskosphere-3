@@ -40,6 +40,7 @@ from backend.website_tracking import router as website_tracking_router
 from backend.invoicing import router as invoicing_router
 from backend.invoice_full_excel import router as invoice_full_excel_router
 from backend.module_data_excel import router as module_data_excel_router
+from backend.ui_preferences import router as ui_preferences_router
 from backend.accounting_core import router as accounting_router
 from backend.party_ledgers import router as party_ledgers_router
 from backend.accounting_extended import router as accounting_ext_router
@@ -14781,6 +14782,7 @@ api_router.include_router(party_ledgers_router)   # Customer/Vendor sub-ledgers 
 api_router.include_router(accounting_ext_router)  # Accounting Extended: Day Book, Cash Flow, Depreciation, TDS/TCS, Bank Recon, etc.
 app.include_router(zero_touch_entry_router)     # already has /api/zte prefix
 app.include_router(learning_router)           # Phase 10 Self-Learning Router
+app.include_router(ui_preferences_router)      # Per-user UI preferences (/api/ui-preferences)
 app.include_router(gst_portal_sync_router)       # already has /api/gst-portal prefix
 app.include_router(accounting_lock_router)       # already has /api/accounting-integrity prefix
 api_router.include_router(bank_accounts_router)
