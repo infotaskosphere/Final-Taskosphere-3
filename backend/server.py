@@ -40,6 +40,7 @@ from backend.website_tracking import router as website_tracking_router
 from backend.invoicing import router as invoicing_router
 from backend.invoice_full_excel import router as invoice_full_excel_router
 from backend.module_data_excel import router as module_data_excel_router
+from backend.attendance_excel import router as attendance_excel_router
 from backend.ui_preferences import router as ui_preferences_router
 from backend.accounting_core import router as accounting_router
 from backend.party_ledgers import router as party_ledgers_router
@@ -14776,6 +14777,7 @@ async def universal_exception_handler(request: Request, exc: Exception):
 # Api Router
 api_router.include_router(invoice_full_excel_router)  # Full-fidelity invoice Excel export/import (round-trip)
 api_router.include_router(module_data_excel_router)  # Full module Excel export/import (clients, tasks, ...)
+api_router.include_router(attendance_excel_router)  # Attendance Excel export / import (/attendance/export-excel, /attendance/import)
 api_router.include_router(invoicing_router)
 api_router.include_router(accounting_router)
 api_router.include_router(party_ledgers_router)   # Customer/Vendor sub-ledgers under AR/AP control accounts
